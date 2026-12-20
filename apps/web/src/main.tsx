@@ -317,6 +317,7 @@ import "./atmosphere.css";
 const resendCooldownKey = "study-room-auth-resend-available-at";
 const emailOtpLength = EMAIL_OTP_LENGTH;
 const googleAuthEnabled = import.meta.env.VITE_GOOGLE_AUTH_ENABLED === "true";
+const GOOGLE_HANDOFF_GUARD_MS = 3000;
 const cameraRequiredWarningCooldownMs = 10 * 60 * 1000;
 const expiredSessionRetryDelaysMs = [20_000, 40_000] as const;
 const expiredSessionStatusLabel = "세션 만료 · 저장 확인 중";
@@ -565,6 +566,7 @@ function DashboardApp() {
   const [otp, setOtp] = useState("");
   const [codeSent, setCodeSent] = useState(false);
   const [desktopProviderStartedAt, setDesktopProviderStartedAt] = useState<number | null>(null);
+  const googleOpeningRef = useRef(false);
   const [resendAvailableAt, setResendAvailableAt] = useState(0);
   const [nowMs, setNowMs] = useState(Date.now());
   const [profile, setProfile] = useState<Profile | null>(null);
@@ -875,6 +877,7 @@ function DashboardApp() {
   }, []);
 
   useEffect(() => {
+    setDesktopProviderStartedAt(null);
     setFeedPlanArticle(null);
     setLearningSelectedId(null);
     setLearningPrepare(null);
@@ -2171,6 +2174,7 @@ function DashboardApp() {
   }
 
   async function signInWithGoogle() {
+    if (busy || googleOpeningRef.current || (desktopProviderStartedAt !== null && Date.now() - desktopProviderStartedAt < GOOGLE_HANDOFF_GUARD_MS)) return;
     if (!googleAuthEnabled) {
       setMessage(
         "Google 로그인을 사용하려면 Supabase Auth에서 Google Provider를 켜고 Client ID/Secret을 등록한 뒤 VITE_GOOGLE_AUTH_ENABLED=true로 바꿔야 합니다.",
@@ -2178,23 +2182,26 @@ function DashboardApp() {
       return;
     }
 
+    googleOpeningRef.current = true;
     setDesktopProviderStartedAt(null);
     setBusy(true);
-    const { error } = isDesktopStudyApp(window)
-      ? await desktopRequest(window, "signInProvider", { provider: GOOGLE_PROVIDER }).then(() => ({ error: null }), error => ({ error }))
-      : await supabase.auth.signInWithOAuth({
-      provider: GOOGLE_PROVIDER,
-      options: {
-        redirectTo: getAuthRedirectTo(window.location.origin),
-      },
-    });
-    setBusy(false);
-
-    if (error) {
-      setMessage(formatAuthError(error.message));
-    } else if (isDesktopStudyApp(window)) {
-      setMessage("");
-      setDesktopProviderStartedAt(Date.now());
+    try {
+      if (isDesktopStudyApp(window)) {
+        await desktopRequest(window, "signInProvider", { provider: GOOGLE_PROVIDER });
+        setMessage("");
+        setDesktopProviderStartedAt(Date.now());
+      } else {
+        const { error } = await supabase.auth.signInWithOAuth({
+          provider: GOOGLE_PROVIDER,
+          options: { redirectTo: getAuthRedirectTo(window.location.origin) },
+        });
+        if (error) throw error;
+      }
+    } catch (error) {
+      setMessage(formatAuthError(error instanceof Error ? error.message : "AUTH_FAILED"));
+    } finally {
+      googleOpeningRef.current = false;
+      setBusy(false);
     }
   }
 
@@ -2762,13 +2769,11 @@ function DashboardApp() {
     setSessionTodoModalOpen(false);
     setSessionTodoStartRequest(null);
     if (request?.action === "resume") {
-      if (sharedStudySnapshotRef.current?.camera && !getSharedCameraView(sharedStudySnapshotRef.current, studyClientId).isOwner) {
-        await resumeTimer(selectedSessionTodoIds, currentId);
-      } else setCameraSetupPrompt({ mode: "break-resume", todoIds: selectedSessionTodoIds, focusId: currentId });
+      await prepareResume(selectedSessionTodoIds, currentId);
     } else if (request?.action === "switch" && activeSession) {
       await runActualAction({ action: "switch", sessionId: activeSession.id, todoIds: selectedSessionTodoIds, currentTodoId: currentId, excludedSeconds: getActiveCameraExcludedSeconds() });
     } else {
-      await startTimer(request?.cameraReadyOverride ?? false, selectedSessionTodoIds, undefined, currentId);
+      await startTimer(request?.cameraReadyOverride ?? false, selectedSessionTodoIds, undefined, currentId, { directDesktopCamera: true });
     }
   }
 
@@ -3290,7 +3295,7 @@ function DashboardApp() {
     }
   }
   function openEndSessionCompletionModal() {
-    if (!activeSession) return;
+    if (!activeSession || (activeSessionPaused && cameraSessionStartingRef.current)) return;
     setLearningCompletionId(activeSession.id);
     setLearningCompletedReviewId(null);
     setLearningCompletionFollowup(false);
@@ -4154,6 +4159,8 @@ function DashboardApp() {
         // An explicit Windows start can go straight to the native consent dialog.
         // Automatic continuation (for example after recovery) still asks in the page.
         if (directDesktopCamera && isDesktopStudyApp(window)) {
+          prompt.todoIds = selectedTodoIds;
+          prompt.focusId = focusId;
           const revision = scenicRouteRef.current.revision;
           const seenSessionId = sharedStudySnapshotRef.current?.active_session?.id;
           prompt.directStartStillValid = () => {
@@ -4416,15 +4423,45 @@ function DashboardApp() {
   }
 
   function requestResumeTimer() {
-    if (!activeSession || !activeSessionPaused || !actualTrackingRef.current || actualIntentRef.current) return;
+    if (!activeSession || !activeSessionPaused || !actualTrackingRef.current || actualIntentRef.current || cameraSessionStartingRef.current) return;
     requestScenicStudyEntry();
     if (!actualTrackingRef.current.todos.some(todo => !todo.is_completed)) {
       openSessionTodoSelection(false, "resume");
       return;
     }
-    if (sharedStudySnapshotRef.current?.camera && !getSharedCameraView(sharedStudySnapshotRef.current, studyClientId).isOwner) {
-      void resumeTimer();
-    } else setCameraSetupPrompt({ mode: "break-resume" });
+    void prepareResume();
+  }
+
+  async function prepareResume(todoIds?: string[], focusId?: string) {
+    if (!activeSession || !activeSessionPaused || busy || cameraSessionStartingRef.current || sessionStartRequestRef.current || actualIntentRef.current) return;
+    const snapshot = sharedStudySnapshotRef.current;
+    if (snapshot?.camera && !getSharedCameraView(snapshot, studyClientId).isOwner) {
+      await resumeTimer(todoIds, focusId);
+      return;
+    }
+    const prompt: CameraSetupPrompt = { mode: "break-resume", todoIds, focusId };
+    if (!isDesktopStudyApp(window)) {
+      setCameraSetupPrompt(prompt);
+      return;
+    }
+    const revision = scenicRouteRef.current.revision;
+    const sessionId = activeSession.id;
+    prompt.directStartStillValid = () => {
+      const state = readDeviceStudyRef.current();
+      const latest = sharedStudySnapshotRef.current;
+      const deadline = cameraRecoveryContextRef.current.deadlineMs;
+      const camera = getSharedCameraView(latest, studyClientId);
+      return state.userId === session?.user.id && state.session?.id === sessionId && state.session.paused
+        && scenicRouteRef.current.revision === revision && (!scenicOpen || scenicOpenRef.current)
+        && actualTrackingRef.current?.session_id === sessionId && !actualIntentRef.current
+        && !endSessionInFlightRef.current && !sessionStartRequestRef.current
+        && deadline !== null && camera.clockMs < deadline && (!latest?.camera || camera.isOwner)
+        && (!snapshot?.camera || latest?.camera?.generation === snapshot.camera.generation)
+        // Immediately after a local pause, the previous snapshot may still say "active".
+        && (latest === snapshot || (latest?.active_session?.id === sessionId
+          && latest.active_session.paused_at === activeSession.paused_at));
+    };
+    await confirmCameraSetupPrompt(prompt);
   }
 
   async function resumeTimer(selectedIds?: string[], selectedFocus?: string) {
@@ -4945,7 +4982,7 @@ function DashboardApp() {
   function closeCameraSetupPrompt() {
     scenicStartIntentRef.current = null;
     if (cameraSetupPrompt?.directStartStillValid && cameraSessionStartingRef.current) {
-      stopCameraMonitoring({ recordEvent: false, preserveIntent: true });
+      stopCameraMonitoring({ recordEvent: false, preserveIntent: true, preserveExcludedSeconds: cameraSetupPrompt.mode === "break-resume" });
     }
     if (cameraSetupPrompt?.mode === "start") {
       sessionTodoSuggestionRef.current = null;
@@ -4959,11 +4996,11 @@ function DashboardApp() {
     const { mode: promptMode, directStartStillValid } = prompt;
     const owner = session?.user.id;
     const attempt = cameraStartAttemptRef.current;
-    cameraSessionStartingRef.current = promptMode === "start";
+    cameraSessionStartingRef.current = promptMode === "start" || Boolean(directStartStillValid);
     const cameraReady = await startCameraMonitoring({ allowWithoutSession: promptMode === "start", canContinue: directStartStillValid });
     if (currentUserIdRef.current !== owner || cameraStartAttemptRef.current > attempt + 1) return;
     const directStartCancelled = directStartStillValid && !directStartStillValid();
-    if (directStartCancelled) stopCameraMonitoring({ recordEvent: false, preserveIntent: true });
+    if (directStartCancelled) stopCameraMonitoring({ recordEvent: false, preserveIntent: true, preserveExcludedSeconds: promptMode === "break-resume" });
     if (!cameraReady || directStartCancelled) {
       cameraSessionStartingRef.current = false;
       if (isDesktopStudyApp(window)) {
@@ -4982,9 +5019,10 @@ function DashboardApp() {
     setCameraSetupPrompt(null);
     if (promptMode === "start") {
       const intent = learningStartIntentRef.current;
-      const focusId = prompt.useSuggestion !== false && intent && intent.userId === session?.user.id ? intent.todoId : undefined;
-      await startTimer(true, focusId ? [focusId] : undefined, undefined, focusId, { useSuggestion: prompt.useSuggestion });
+      const focusId = prompt.focusId ?? (prompt.useSuggestion !== false && intent && intent.userId === session?.user.id ? intent.todoId : undefined);
+      await startTimer(true, prompt.todoIds ?? (focusId ? [focusId] : undefined), undefined, focusId, { useSuggestion: prompt.useSuggestion });
     } else if (promptMode === "break-resume") {
+      cameraSessionStartingRef.current = false;
       const resumed = await resumeTimer(prompt.todoIds, prompt.focusId);
       if (!resumed && !actualIntentRef.current) {
         stopCameraMonitoring({ recordEvent: true, preserveExcludedSeconds: true });
@@ -5495,7 +5533,8 @@ function DashboardApp() {
 
   function renderSessionTodoList() {
     if (!activeSession) return null;
-    return <ActualStudyPanel compact tracking={actualTracking?.session_id === activeSession.id ? actualTracking : null} paused={activeSessionPaused} nowMs={nowMs} leaseExpiresAt={activeSession.lease_expires_at} goalTitles={goalTitleById} cameraTotal={activeCameraExcludedSeconds} timeZone={timeZone} busy={busy || Boolean(actualIntent)} focusId={currentSessionTodoId ?? actualTracking?.current_todo_id ?? null} onFocus={setCurrentSessionTodoId} onChoose={() => {
+    return <ActualStudyPanel compact tracking={actualTracking?.session_id === activeSession.id ? actualTracking : null} paused={activeSessionPaused} nowMs={nowMs} leaseExpiresAt={activeSession.lease_expires_at} goalTitles={goalTitleById} cameraTotal={activeCameraExcludedSeconds} timeZone={timeZone} busy={busy || desktopCameraPreparing || Boolean(actualIntent)} focusId={currentSessionTodoId ?? actualTracking?.current_todo_id ?? null} onFocus={setCurrentSessionTodoId} onChoose={() => {
+      if (cameraSessionStartingRef.current) return;
       if (activeSessionPaused) requestScenicStudyEntry();
       openSessionTodoSelection(false, activeSessionPaused ? "resume" : "switch");
     }}
@@ -5692,6 +5731,8 @@ function DashboardApp() {
   }
 
   if (!session) {
+    const googleWaiting = desktopProviderStartedAt !== null && nowMs - desktopProviderStartedAt < 300000;
+    const googleJustOpened = desktopProviderStartedAt !== null && nowMs - desktopProviderStartedAt < GOOGLE_HANDOFF_GUARD_MS;
     return (
       <main className="login-shell">
         <section className="login-panel" onPaste={handleLoginPaste}>
@@ -5723,13 +5764,13 @@ function DashboardApp() {
             <button
               className={`google-login ${googleAuthEnabled ? "" : "google-login-pending"}`}
               onClick={signInWithGoogle}
-              disabled={busy}
+              disabled={busy || googleJustOpened}
               type="button"
             >
               <Chrome size={18} />
-              {googleAuthEnabled ? "Google로 로그인" : "Google 로그인 설정 필요"}
+              {!googleAuthEnabled ? "Google 로그인 설정 필요" : googleJustOpened ? "브라우저로 이동 중…" : googleWaiting ? "Google 로그인 다시 열기" : "Google로 로그인"}
             </button>
-            {desktopProviderStartedAt !== null && <p className="login-provider-status" role="status" aria-live="polite">{nowMs - desktopProviderStartedAt < 300000
+            {desktopProviderStartedAt !== null && <p className="login-provider-status" role="status" aria-live="polite">{googleWaiting
               ? "브라우저에서 Google 로그인을 완료해 주세요. 완료되면 이 앱에 연결됩니다."
               : "Google 로그인 대기 시간이 지났습니다. Google로 로그인을 다시 눌러 주세요."}</p>}
             <div className="login-divider">
@@ -5793,18 +5834,19 @@ function DashboardApp() {
   };
 
   const isDesktopIdle = isDesktopStudyApp(window) && !activeSession;
-  const desktopCameraPreparing = isDesktopIdle && cameraStatus === "starting";
+  const desktopCameraPreparing = (isDesktopIdle && cameraStatus === "starting")
+    || (isDesktopStudyApp(window) && activeSessionPaused && cameraSessionStartingRef.current);
   const desktopCameraStartLabel = isDesktopIdle
     ? desktopCameraPreparing ? "카메라 준비 중…" : !cameraEnabled ? "카메라 켜고 시작" : null
     : null;
   const focusActionDisabled = busy || !dashboardReady || desktopCameraPreparing || Boolean(actualIntent) || Boolean(activeSession && actualTracking?.session_id !== activeSession.id);
-  const focusEndDisabled = busy || !activeSession || Boolean(actualIntent) || actualTracking?.session_id !== activeSession?.id;
+  const focusEndDisabled = busy || desktopCameraPreparing || !activeSession || Boolean(actualIntent) || actualTracking?.session_id !== activeSession?.id;
   const continueFromBookmark = continuity.supported && learningBookmark;
-  const idleFocusActionLabel = desktopCameraPreparing ? "카메라 준비 중…"
-    : continueFromBookmark && (continueFromBookmark.localDate < calendarDateKey || !desktopCameraStartLabel)
+  const idleFocusActionLabel = continueFromBookmark && (continueFromBookmark.localDate < calendarDateKey || !desktopCameraStartLabel)
       ? "이 지점부터 시작" : desktopCameraStartLabel ?? studyStartAction.label;
   const focusActionLabel = !dashboardReady ? (dashboardLoading ? "학습 정보 확인 중…" : "학습 정보 확인 필요")
     : !activeSession && blockingRecoveryRequests.length > 0 ? "회복루틴 작성 후 시작"
+    : desktopCameraPreparing ? "카메라 준비 중…"
     : !activeSession ? idleFocusActionLabel : activeSessionPaused ? "공부 계속하기" : "잠시 쉬기";
   const focusAction = !activeSession ? requestAdaptiveStudyStart : activeSessionPaused ? requestResumeTimer : () => { void pauseTimer(); };
 
@@ -5839,7 +5881,7 @@ function DashboardApp() {
         {activeSection === "together" && (
           <RecoverableSection {...sectionRecovery} title="팀 공부" fallback={<p role="status">함께 공부방을 불러오고 있어요…</p>}>
             <TeamStudy key={session.user.id} supabase={supabase} userId={session.user.id} registered={!session.user.is_anonymous} inviteToken={teamInviteToken} onClearInvite={() => setTeamInviteToken(null)} onPendingWrite={desktopAuth ? beginDesktopSectionWrite : undefined}
-              personal={{ ready: dashboardReady, busy: busy || Boolean(actualIntent) || Boolean(activeSession && actualTracking?.session_id !== activeSession.id), sessionId: activeSession?.id ?? null, paused: activeSessionPaused, canConnect: canConnectPersonalSession(activeSession, actualTracking, nowMs), seconds: currentSessionSeconds, startLabel: studyStartAction.label }}
+              personal={{ ready: dashboardReady, busy: busy || desktopCameraPreparing || Boolean(actualIntent) || Boolean(activeSession && actualTracking?.session_id !== activeSession.id), sessionId: activeSession?.id ?? null, paused: activeSessionPaused, canConnect: canConnectPersonalSession(activeSession, actualTracking, nowMs), seconds: currentSessionSeconds, startLabel: studyStartAction.label }}
               onStart={requestAdaptiveStudyStart} onResume={requestResumeTimer} onPause={() => void pauseTimer()} onEnd={() => void openEndSessionCompletionModal()} />
           </RecoverableSection>
         )}
@@ -6585,6 +6627,8 @@ function DashboardApp() {
               </div>
               <p className="reminder-copy" id="session-todo-intro">
                 오늘 미완료 할 일 중 이번 집중 세션에서 처리할 일을 1개 이상 선택하세요.
+                {isDesktopStudyApp(window) && !cameraEnabled && (!activeSession || (activeSessionPaused && (!sharedStudySnapshot?.camera || sharedCameraView.isOwner)))
+                  && " 시작하거나 재개할 때 이 PC의 카메라가 켜집니다."}
               </p>
               <p className="session-todo-schedule-note" id="session-todo-schedule-note">
                 새 할 일은 시간까지 입력하면 오늘의 타임 스케줄에 바로 표시됩니다. 숫자를 직접 입력하거나 시계 아이콘으로 선택하세요.

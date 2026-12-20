@@ -99,7 +99,8 @@
 ## Windows 데스크톱 경계
 
 - loopback 성공 응답은 인증 callback이 resolve한 뒤 현재 인증 탭의 `window.close()`만 시도한다. 고정 스크립트의 SHA256 CSP만 허용하고 unsafe-inline/eval·외부 script·다른 탭 조작은 없다. 실패/취소 응답에는 script를 넣지 않고, Chrome의 닫기 거부는 완료 안내 fallback으로 남긴다. 기존 PKCE/수신기 수명·native 창 복원·학습 상태 소유권은 불변이다.
-- Windows 0.1.11은 검증된 Supabase HTTPS authorize URL을 시스템 브라우저에서 바로 연다. 승인된 추가 클릭 제거로 기존 `/auth/start/` 화면은 폐기한다. 직접 열린 탭은 Chrome 정책상 완료 화면이 남을 수 있다. 기존 loopback callback·일회 교환·앱 복원은 유지한다.
+- Windows 0.1.13은 0.1.12의 별도 `/auth/start/` 클릭을 제거하고 0.1.11처럼 검증된 Supabase HTTPS authorize URL을 시스템 브라우저에서 바로 연다. Chrome 정책상 완료 탭이 남을 수 있다. 기존 loopback callback·일회 교환·앱 복원은 유지한다. DashboardApp은 열기 중과 직후 연속 클릭만 차단한다.
+- Windows에서 직접 할 일을 선택해 시작하거나 휴식을 끝낼 때 DashboardApp의 startTimer/prepareResume가 기존 confirmCameraSetupPrompt를 호출한다. 실제 동의는 계속 desktopRuntime이 소유하며 다른 기기의 카메라 담당을 빼앗지 않는다. 자동 복구·실패 재시도·일정 충돌 검토는 직접 시작과 별개다.
 
 - Google OAuth 수신은 승인된 `desktopLoopback.mjs`의 127.0.0.1 임시 HTTP transport를 main에서 auth에 주입한다. 32바이트 nonce/정확 Host·원문 path·GET·단일 code·5분·일회성만 허용하며 auth가 자원 수명을 소유한다. SDK PKCE·identity·generation·암호화·기존 웹 티켓은 desktopAuth가 계속 소유한다. loopback intent는 restart/legacy URI로 소비하지 않는다. 일반 웹 origin의 loopback 개발 허용과 이 native OAuth 수신기는 별개다. [승인 설계](../docs/superpowers/specs/2026-10-27-desktop-loopback-design.md).
 

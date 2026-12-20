@@ -529,7 +529,8 @@ test('real Electron X hides one document and fake video plus heartbeat continue 
 });
 
 test('Windows safeStorage encrypts synthetic credential and real lifecycle metadata across process restart', { timeout: 60000 }, async t => {
-  const userData = path.join(output, 'restart-' + randomUUID());
+  // The run directory is already unique. Keep Chromium's Local State path short on Windows.
+  const userData = path.join(output, 'restart');
   const first = await fixture(t, userData);
   const synthetic = 'SYNTHETIC-ONLY-NOT-A-REAL-CREDENTIAL-20261025';
   assert.equal(await first.app.evaluate(() => acceptance.storage.secure), true);

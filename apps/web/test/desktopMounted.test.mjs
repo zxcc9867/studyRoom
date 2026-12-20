@@ -17,20 +17,24 @@ window.desktopFixture.sdkIdentity=()=>authSession?.user.id??null;
 `);
 const authStart = backend.indexOf(' auth:{');
 const authEnd = backend.indexOf('\n functions:', authStart);
-backend = backend.slice(0, authStart) + ` auth:{
+backend = backend.slice(0, authStart) + ` channel:()=>({on(){return this;},subscribe(){return this;}}),removeChannel:async()=>{},
+ auth:{
  getSession:async()=>({data:{session:authSession},error:null}),
  signOut:async options=>{state.calls.push({name:'auth.signOut',args:options});authSession=null;announce('SIGNED_OUT',null);return {error:null};},
  verifyOtp:async args=>{state.calls.push({name:'auth.verifyOtp',args});if(window.desktopFixture.holdTicket)await new Promise(r=>window.desktopFixture.releaseTicket=r);authSession={access_token:'test-only',user:{id:window.desktopFixture.exchangeUser??'owner',email:'fixture@example.test',user_metadata:{}}};announce('SIGNED_IN',authSession);return {data:{session:authSession,user:authSession.user},error:null};},
  onAuthStateChange:cb=>{callbacks.add(cb);return {data:{subscription:{unsubscribe(){callbacks.delete(cb)}}}};},
  getUser:async()=>({data:{user:authSession?.user??null},error:null})
  },` + backend.slice(authEnd);
-backend = backend.replace(" if(name==='get_actual_study_state')", ` if(name==='complete_study_session'){
+backend = backend.replace(" if(name==='get_actual_study_state')", ` if(name==='learning_continuity_snapshot'&&desktopFixture.continuity)return {data:{version:1,bookmarks:[],results:[]},error:null};
+ if(name==='complete_study_session'){
   const finish=()=>{state.sessions=state.sessions.map(s=>s.id===args.p_session_id?{...s,status:'completed',ended_at:now}:s);state.reflections.push({session_id:args.p_session_id,note:args.p_note,next_action:args.p_next_action,created_at:now});return {data:null,error:null};};
   if(state.holdCompletion)return new Promise(resolve=>state.releaseCompletion=()=>resolve(finish()));return finish();
  }
  if(name==='get_actual_study_state')`);
 backend = backend.replace(" if(name==='study_device_snapshot'||", ` if(name==='study_device_snapshot'&&state.remoteStarted)state.sessions=[row];
  if(name==='study_device_snapshot'||`);
+backend = backend.replace('const camera=active&&state.camera?', `const camera=desktopFixture.cameraOwner==='none'?null:
+  desktopFixture.cameraOwner==='remote'&&state.camera?{...state.camera,owner_client_id:'other',is_owner:false}:active&&state.camera?`);
 backend=backend.replace("if(name==='tech-feed'&&body.action==='timezone')state.profile.time_zone=body.time_zone;",`if(name==='tech-feed'&&body.action==='timezone'){
  if(state.holdTimezone)await new Promise((resolve,reject)=>{state.releaseTimezone=resolve;state.rejectTimezone=()=>reject(new Error('fixture timezone failure'));});
  state.profile.time_zone=body.time_zone;
@@ -47,7 +51,6 @@ backend=backend.replace('insert=null,update=null,reflectionOps=[]','insert=null,
 backend=backend.replace(" if(name==='team_study_snapshot')return", ` if(name==='team_study_action'&&args.p_action==='set_goal')return new Promise((resolve,reject)=>{state.releaseGoal=()=>resolve({data:{ok:true},error:null});state.rejectGoal=()=>reject(new Error('fixture goal failure'));});
  if(name==='team_study_snapshot'&&state.teamFixture)return {data:{tag:'기존#태그',team:{id:'team',name:'테스트 팀',owner_id:'owner',time_zone:'Asia/Tokyo',member_count:1},members:[{user_id:'owner',display_name:'본인',state:'ready',share_title:false,share_goal:true,goal:''}],invitations:[],invite_links:[],round:null,forest:{accepted_seconds:0,pending_sessions:0,trees:0,progress_seconds:0},server_now:now},error:null};
  if(name==='team_study_snapshot')return`);
-backend=backend.replace(' from:query,', " from:query,channel:()=>({on(){return this;},subscribe(){return this;}}),removeChannel:async()=>{},");
 backend=backend.replace("state.calls.push({name,args:body});", `state.calls.push({name,args:body});
 if(name==='tech-feed'&&['save','topics_save'].includes(body.action)){
  await new Promise((resolve,reject)=>{state.releaseFeed=resolve;state.rejectFeed=()=>reject(new Error('fixture feed failure'));});
@@ -133,6 +136,11 @@ mounted('desktop common Google and email OTP keep eight-digit input and route na
 mounted('desktop Google login explains browser handoff and an expired wait without pretending sign-in succeeded', () => withDesktop('login', async page => {
   await page.getByRole('button', { name:'Google로 로그인', exact:true }).click();
   await page.getByRole('status').filter({hasText:'브라우저에서 Google 로그인을 완료해 주세요.'}).waitFor();
+  const google = page.locator('.google-login');
+  await google.evaluate(button => button.click());
+  assert.equal(await page.evaluate(()=>desktopFixture.calls.filter(c=>c.action==='signInProvider').length),1,'a second click must not invalidate the first browser login');
+  await page.clock.fastForward(5000);
+  assert.equal(await google.isEnabled(),true,'a closed browser window can be reopened deliberately');
   assert.equal(await page.locator('.dashboard-shell').count(),0);
   await page.clock.fastForward(301000);
   await page.getByRole('status').filter({hasText:'Google 로그인 대기 시간이 지났습니다.'}).waitFor();
@@ -277,6 +285,92 @@ mounted('desktop start requests native camera consent without an extra web promp
   assert.equal(await page.evaluate(() => desktopFixture.mediaRequests),1);
   assert.equal(await page.evaluate(() => fixture.calls.some(c=>c.name==='confirm_actual_study_action')),false);
 }, {cameraAllowed:true,holdCamera:true}));
+mounted('desktop direct camera: choosing other tasks starts once with all selected tasks and focus', () => withDesktop('start', async page => {
+  await page.getByRole('button',{name:'다른 할 일 선택'}).click();
+  const picker = page.locator('.session-todo-modal');
+  for (const box of await picker.locator('.session-todo-choice-list input[type=checkbox]').all()) await box.check();
+  await picker.getByRole('radio',{name:'다음 날 알고리즘'}).check();
+  await page.evaluate(()=>fixture.collision=false);
+  await picker.getByRole('button',{name:/선택한 할 일로 시작/}).click();
+  assert.equal(await page.getByRole('dialog',{name:'카메라 인증 필요'}).count(),0);
+  await page.getByRole('region',{name:'풍경 집중 화면'}).waitFor();
+  assert.deepEqual(await page.evaluate(()=>[fixture.links,fixture.current,desktopFixture.mediaRequests,
+    fixture.calls.filter(c=>c.name==='confirm_actual_study_action').map(c=>c.args.p_preview.todo_ids)]),
+    [['a','b'],'b',1,[['a','b']]]);
+}, {cameraAllowed:true,continuity:true}));
+
+mounted('desktop direct camera: resume from a break needs no second confirmation, even with rapid clicks', () => withDesktop('active', async page => {
+  await page.getByRole('dialog',{name:'카메라 인증 필요'}).getByRole('button',{name:'나중에'}).click();
+  await page.getByRole('button',{name:'잠시 쉬기',exact:true}).click();
+  const resume = page.locator('.topbar-actions button').first();
+  await resume.filter({hasText:'공부 계속하기'}).waitFor();
+  await page.evaluate(()=>fixture.collision=false);
+  await resume.evaluate(button=>{button.click();button.click();});
+  assert.equal(await page.getByRole('dialog',{name:'카메라 인증 필요'}).count(),0);
+  await page.waitForFunction(()=>!!desktopFixture.releaseCamera);
+  assert.equal(await resume.isDisabled(),true);
+  assert.equal(await page.getByRole('button',{name:'종료',exact:true}).isDisabled(),true);
+  assert.equal(await page.evaluate(()=>desktopFixture.calls.filter(c=>c.action==='cameraConsent').length),1);
+  await page.evaluate(()=>desktopFixture.releaseCamera());
+  await page.getByRole('region',{name:'풍경 집중 화면'}).waitFor();
+  assert.deepEqual(await page.evaluate(()=>[desktopFixture.mediaRequests,fixture.sessions[0].paused_at,
+    fixture.calls.filter(c=>c.name==='confirm_actual_study_action').map(c=>c.args.p_preview.action)]),[1,null,['resume']]);
+}, {cameraAllowed:true,holdCamera:true}));
+
+for (const cameraOwner of ['none','remote']) {
+  mounted('desktop direct camera: resume notice reflects camera owner ' + cameraOwner, () => withDesktop('empty-links', async page => {
+    await page.locator('.topbar-actions button').first().click();
+    const intro = await page.locator('#session-todo-intro').innerText();
+    assert.equal(intro.includes('이 PC의 카메라가 켜집니다'),cameraOwner === 'none');
+  }, {cameraOwner}));
+}
+async function chooseResumeTask(page) {
+  await page.locator('.topbar-actions button').first().click();
+  const picker = page.locator('.session-todo-modal');
+  await picker.locator('.session-todo-choice-list input[type=checkbox]').first().check();
+  await picker.getByRole('button',{name:/선택한 할 일로 재개/}).click();
+}
+mounted('desktop direct camera: resume keeps schedule review and a cancelled permission never starts study', () => withDesktop('empty-links', async page => {
+  await chooseResumeTask(page);
+  const retry = page.getByRole('dialog',{name:'카메라 인증 필요'});
+  await retry.getByRole('alert').waitFor();
+  assert.equal(await page.evaluate(()=>desktopFixture.mediaRequests),0);
+  await page.evaluate(()=>desktopFixture.cameraAllowed=true);
+  await retry.getByRole('button',{name:'카메라 켜고 공부 계속하기'}).click();
+  await page.getByRole('dialog',{name:'공부와 일정 변경 확인'}).waitFor();
+  assert.equal(await page.evaluate(()=>fixture.calls.some(c=>c.name==='confirm_actual_study_action')),false);
+  await page.getByRole('button',{name:'취소 · 그대로 두기'}).click();
+  assert.ok(await page.evaluate(()=>fixture.sessions[0].paused_at && desktopFixture.streams[0].getTracks().every(t=>t.readyState==='ended')));
+}));
+mounted('desktop direct camera: leaving before resume consent prevents media and study changes', () => withDesktop('empty-links', async page => {
+  await chooseResumeTask(page);
+  await page.waitForFunction(()=>!!desktopFixture.releaseCamera);
+  assert.equal(await page.getByRole('button',{name:'집중할 할 일 선택'}).isDisabled(),true);
+  await page.evaluate(()=>location.hash='settings');
+  await page.getByRole('heading',{name:'설정',exact:true}).waitFor();
+  await page.evaluate(()=>desktopFixture.releaseCamera());
+  await probe(page,'after-resume-navigation');
+  assert.equal(await page.evaluate(()=>desktopFixture.mediaRequests),0);
+  assert.equal(await page.evaluate(()=>fixture.calls.some(c=>c.name==='preview_actual_study_action')),false);
+}, {cameraAllowed:true,holdCamera:true}));
+for (const change of ['owner','new-break']) {
+  mounted(`desktop direct camera: a remote ${change} change invalidates pending resume`, () => withDesktop('empty-links', async page => {
+    await chooseResumeTask(page);
+    await page.waitForFunction(()=>!!desktopFixture.releaseCamera);
+    const before=await page.evaluate(change=>{
+      const count=fixture.calls.filter(c=>c.name==='study_device_snapshot').length;
+      if(change==='owner') fixture.camera.owner_client_id='another-device';
+      else fixture.sessions[0]={...fixture.sessions[0],paused_at:'2026-09-21T14:30:01Z'};
+      window.dispatchEvent(new Event('focus'));
+      return count;
+    },change);
+    await page.waitForFunction(n=>fixture.calls.filter(c=>c.name==='study_device_snapshot').length>n,before);
+    await page.evaluate(()=>desktopFixture.releaseCamera());
+    await page.locator('.topbar-actions button').first().filter({hasText:'공부 계속하기'}).waitFor();
+    assert.equal(await page.evaluate(()=>desktopFixture.mediaRequests),0);
+    assert.equal(await page.evaluate(()=>fixture.calls.some(c=>c.name==='preview_actual_study_action')),false);
+  }, {cameraAllowed:true,holdCamera:true}));
+}
 mounted('desktop camera consent accepted after a remote session starts does not acquire media', () => withDesktop('start', async page => {
   await page.locator('.topbar-actions button').first().click();
   await page.waitForFunction(() => Boolean(desktopFixture.releaseCamera));

@@ -1,4 +1,7 @@
 # Active Context
+- 2026-12-14 · codex · `codex/lease-expiry-reconciliation` · 기준 12ceca9. Windows 중복 클릭 최소화 승인. 설치 0.1.12는 다른 트리의 중간 인증창 방식이므로 현재 트리의 직접 로그인으로 0.1.13을 빌드했다. [PRD](prd-windows-desktop.md).
+- 오늘·풍경·할 일 선택에서 명시적 시작/휴식 재개 시 Windows 첫 동의·실패 재시도만 유지한다. 승인 대기 중 중복 조작·다른 화면·원격 변경을 차단. 가상 카메라와 합성 인증 사용, 학습 기록·기존 앱·다른 트리 보존. 실제 덮어설치 및 사용자 계정 수용은 별도.
+- 검증: Dune 위반 0·공식 7/7·Chrome 49/49·독립 재검토 통과. Electron 29/30(합성 Google 복귀·트레이 6분 포함), 실패한 재시작 1건은 테스트 프로필 경로 단축 후 단독 재검증 통과. 0.1.13 x64 NSIS 빌드 및 ASAR 대조 완료. 운영 공통 화면과 Windows 설치본은 별도 적용.
 - 2026-11-26 · `codex/lease-expiry-reconciliation`: 오늘·풍경 만료 표시, 기존 상태 조회 후 15초 제한 종료 요청과 20초·40초 재시도 상한. 만료 상태에서는 회복·비활성 자동 종료가 중복으로 쓰지 않는다. 수동 처리·학습 데이터·DB·네이티브 앱 변경 없음. [PRD](prd-scenic-study.md).
 - 검증: 브라우저 19/19, 공식 7/7·Dune 0, 독립 검토 Critical/Important 0. 최초 잘못된 재시도/낡은 연장 상태 재현 후 해결. 개인 기록·실기기 검증 없음. 서버 조회와 기존 종료 RPC 사이의 동시 변경은 DB에서 원자적으로 막는 변경 범위가 아니다.
 - 운영: 제품 `cb2b027`, Actions `45644981801` 성공, Vercel `dpl_F2epud4eUVKVMWUu2JF1n4WobWzu` READY/정확 SHA/운영 별칭/HTML·JS 200/새 상태 문구 확인. 기존 Supabase RPC 두 개 존재를 조회로 확인, 기록·DB 수정 없음.
